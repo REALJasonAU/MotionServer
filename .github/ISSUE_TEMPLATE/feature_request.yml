@@ -1,0 +1,14 @@
+name: Feature request
+description: Something Motion Server should do (see "What doesn't work yet" in the README first)
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What you'd like
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why (what you're running, how many players)

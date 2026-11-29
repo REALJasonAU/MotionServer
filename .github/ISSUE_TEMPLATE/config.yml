@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Mojang's EULA
+    url: https://aka.ms/MinecraftEULA
+    about: Hosting any Minecraft server means agreeing to Mojang's EULA yourself.

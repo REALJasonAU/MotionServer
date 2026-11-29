@@ -1,0 +1,194 @@
+{
+    "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PTERODACTYL PANEL - PTERODACTYL.IO",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-11-29T19:00:00+10:30",
+    "name": "Motion Server",
+    "author": "motion@users.noreply.github.com",
+    "description": "Motion Server: a lightweight dedicated server for Minecraft Java Edition 1.21.11 (NativeAOT on Windows, a self-contained single file on Linux; no Java or .NET install). Runs no Mojang code; it downloads Mojang's 1.21.11 client jar on first start and only reads its data. https://github.com/REALJasonAU/MotionServer",
+    "features": [
+        "eula"
+    ],
+    "docker_images": {
+        "Debian (Pterodactyl yolks)": "ghcr.io/pterodactyl/yolks:debian"
+    },
+    "file_denylist": [],
+    "startup": "./motion-server --host 0.0.0.0 --port {{SERVER_PORT}}",
+    "config": {
+        "files": "{\"motion-server.toml\": {\"parser\": \"file\", \"find\": {\"port = \": \"port = {{server.build.default.port}}\", \"host = \": \"host = \\\"0.0.0.0\\\"\"}}}",
+        "startup": "{\"done\": \" listening on \"}",
+        "logs": "{}",
+        "stop": "stop"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\n# Motion Server - Pterodactyl install script (runs in ghcr.io/pterodactyl/installers:debian, server files in /mnt/server).\n# Downloads the linux-x64 release zip from github.com/REALJasonAU/MotionServer, checks its SHA-256 against the\n# release's SHA256SUMS.txt, and unpacks it. It never accepts Mojang's EULA: eula.txt is created with eula=false.\nset -euo pipefail\nREPO=\"REALJasonAU/MotionServer\"\nSERVER_DIR=\"${SERVER_DIR:-/mnt/server}\"\nVERSION=\"${VERSION:-latest}\"\n\nif ! command -v jq >/dev/null || ! command -v unzip >/dev/null || ! command -v curl >/dev/null; then\n    apt-get update -qq && apt-get install -y -qq curl jq unzip ca-certificates >/dev/null\nfi\n\nmkdir -p \"$SERVER_DIR\"\ncd \"$SERVER_DIR\"\nAPI=\"${MOTION_RELEASE_API:-https://api.github.com/repos/$REPO/releases}\" # overridable for dry runs\nif [ -z \"$VERSION\" ] || [ \"$VERSION\" = \"latest\" ]; then\n    RELEASE_JSON=\"$(curl -fsSL \"$API?per_page=1\" | jq '.[0]')\" # newest release, pre-releases included\nelse\n    RELEASE_JSON=\"$(curl -fsSL \"$API/tags/$VERSION\")\"\nfi\n\nTAG=\"$(echo \"$RELEASE_JSON\" | jq -r '.tag_name')\"\nZIP_URL=\"$(echo \"$RELEASE_JSON\" | jq -r '.assets[] | select(.name | test(\"linux-x64\\.zip$\")) | .browser_download_url' | head -n1)\"\nSUMS_URL=\"$(echo \"$RELEASE_JSON\" | jq -r '.assets[] | select(.name == \"SHA256SUMS.txt\") | .browser_download_url' | head -n1)\"\nif [ -z \"$ZIP_URL\" ] || [ \"$ZIP_URL\" = \"null\" ] || [ -z \"$SUMS_URL\" ] || [ \"$SUMS_URL\" = \"null\" ]; then\n    echo \"Release $TAG has no linux-x64 zip or SHA256SUMS.txt\" >&2\n    exit 1\nfi\n\nZIP_NAME=\"$(basename \"$ZIP_URL\")\"\necho \"Installing Motion Server $TAG ($ZIP_NAME)\"\ncurl -fsSL -o \"$ZIP_NAME\" \"$ZIP_URL\"\ncurl -fsSL -o SHA256SUMS.txt \"$SUMS_URL\"\nEXPECTED=\"$(grep \" $ZIP_NAME\\$\" SHA256SUMS.txt | awk '{print $1}')\"\nACTUAL=\"$(sha256sum \"$ZIP_NAME\" | awk '{print $1}')\"\nif [ -z \"$EXPECTED\" ] || [ \"$EXPECTED\" != \"$ACTUAL\" ]; then\n    echo \"SHA-256 mismatch for $ZIP_NAME (expected '$EXPECTED', got '$ACTUAL')\" >&2\n    rm -f \"$ZIP_NAME\" SHA256SUMS.txt\n    exit 1\nfi\n\nunzip -o -q \"$ZIP_NAME\" -d .\nrm -f \"$ZIP_NAME\" SHA256SUMS.txt start.bat\nchmod +x motion-server\n# The operator accepts Mojang's EULA themselves (the EULA variable, or eula.txt); the installer never does.\nif [ ! -f eula.txt ]; then\n    printf '#Set eula=true only if you agree to https://aka.ms/MinecraftEULA\\neula=false\\n' > eula.txt\nfi\n\necho \"Motion Server $TAG installed\"\n",
+            "container": "ghcr.io/pterodactyl/installers:debian",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Version",
+            "description": "Motion Server release to install: latest, or a tag such as v0.1.0. Reinstall the server to change it.",
+            "env_variable": "VERSION",
+            "default_value": "latest",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:20",
+            "field_type": "text"
+        },
+        {
+            "name": "Accept Mojang's EULA",
+            "description": "Set to true only if YOU agree to Mojang's EULA (https://aka.ms/MinecraftEULA). The server won't start until the server owner accepts it; nobody accepts it for you.",
+            "env_variable": "EULA",
+            "default_value": "false",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Message of the day",
+            "description": "Server-list text. & colour codes work; \n starts the second line.",
+            "env_variable": "MOTION_SERVER_MOTD",
+            "default_value": "&bA Motion Server",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:200",
+            "field_type": "text"
+        },
+        {
+            "name": "Max players",
+            "description": "Players allowed online at once.",
+            "env_variable": "MOTION_SERVER_MAX_PLAYERS",
+            "default_value": "100",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:1|max:100000",
+            "field_type": "text"
+        },
+        {
+            "name": "Online mode",
+            "description": "true checks accounts with Mojang; false allows offline (cracked) logins, only safe behind a proxy.",
+            "env_variable": "MOTION_SERVER_ONLINE_MODE",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "View distance",
+            "description": "Chunks sent around each player (2-32).",
+            "env_variable": "MOTION_WORLD_VIEW_DISTANCE",
+            "default_value": "10",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:2|max:32",
+            "field_type": "text"
+        },
+        {
+            "name": "Simulation distance",
+            "description": "Chunks around players where things move and grow (2-32).",
+            "env_variable": "MOTION_WORLD_SIMULATION_DISTANCE",
+            "default_value": "8",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:2|max:32",
+            "field_type": "text"
+        },
+        {
+            "name": "Game mode",
+            "description": "Default game mode for new players: survival, creative, adventure or spectator.",
+            "env_variable": "MOTION_WORLD_GAMEMODE",
+            "default_value": "survival",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:survival,creative,adventure,spectator",
+            "field_type": "text"
+        },
+        {
+            "name": "Mod: Essentials commands",
+            "description": "Built-in mod: /spawn, /home, /tpa, /back, /warp, /msg …. true or false.",
+            "env_variable": "MOTION_MODS_ESSENTIALS",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Mod: Permission groups",
+            "description": "Built-in mod: groups and chat prefixes from permissions.json. true or false.",
+            "env_variable": "MOTION_MODS_PERMISSIONS",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Mod: Anti-cheat",
+            "description": "Built-in mod: movement speed, fly and reach checks (puts players back, never kicks unless configured). true or false.",
+            "env_variable": "MOTION_MODS_ANTICHEAT",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Mod: Chunk pre-generation",
+            "description": "Built-in mod: the /pregen command. true or false.",
+            "env_variable": "MOTION_MODS_PREGEN",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Mod: Scheduled backups",
+            "description": "Built-in mod: zips of the world in backups/ every hour. true or false.",
+            "env_variable": "MOTION_MODS_BACKUPS",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Mod: Auto-tuner",
+            "description": "Built-in mod: lowers view/simulation distance when ticks get slow. true or false.",
+            "env_variable": "MOTION_MODS_AUTOTUNE",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Mod: Status command",
+            "description": "Built-in mod: /status, /tps: tick times, memory, chunks. true or false.",
+            "env_variable": "MOTION_MODS_STATUS",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Mod: Lag-machine test tool",
+            "description": "Built-in mod: /lagtest (operators only). true or false.",
+            "env_variable": "MOTION_MODS_LAGTEST",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        }
+    ]
+}
