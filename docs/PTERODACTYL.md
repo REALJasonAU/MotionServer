@@ -64,7 +64,10 @@ win over the file. Everything else stays editable in `motion-server.toml` in the
   - every variable maps to a real config key;
   - the EULA defaults to false;
   - the install script checks SHA-256 and never writes `eula=true`.
-- The install script was dry-run with Git Bash on Windows against a local stand-in for the GitHub API serving the real v0.1.0 files: it installed the server and wrote `eula=false`, and it refused a tampered zip (SHA-256 mismatch).
+- The install script was dry-run with Git Bash on Windows:
+  - against a local stand-in for the GitHub API: it installed the server and wrote `eula=false`, and it refused a
+    tampered zip (SHA-256 mismatch);
+  - against the published v0.1.0 release, both `VERSION=latest` and `VERSION=v0.1.0`: installed, `eula=false`.
 
 **Not tested:** a real Pterodactyl panel and Wings, and a Linux container (neither is available on the machine this
 was built on).
