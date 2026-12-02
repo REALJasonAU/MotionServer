@@ -20,7 +20,7 @@ which runs anywhere but generates chunks about 40 % slower.
 
 ```sh
 mkdir motion && cd motion
-V=v0.2.0   # the release you want
+V=v0.2.1   # the release you want
 curl -fsSLO https://github.com/REALJasonAU/MotionServer/releases/download/$V/motion-server-$V-linux-x64.zip
 curl -fsSLO https://github.com/REALJasonAU/MotionServer/releases/download/$V/SHA256SUMS.txt
 sha256sum -c --ignore-missing SHA256SUMS.txt
@@ -30,7 +30,7 @@ unzip motion-server-*-linux-x64.zip && ./start.sh
 **Docker:** the `Dockerfile` here installs a release into a slim Debian image.
 
 ```sh
-docker build -t motion-server --build-arg VERSION=v0.2.0 .
+docker build -t motion-server --build-arg VERSION=v0.2.1 .
 docker run -it -p 25565:25565 -v motion-data:/data motion-server
 ```
 
