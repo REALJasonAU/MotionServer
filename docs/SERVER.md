@@ -321,6 +321,8 @@ pwsh tools/release/build-server.ps1                                # release zip
 NativeAOT needs the Visual Studio C++ build tools on Windows (or clang on Linux). `build-server.ps1` pins the
 runtime to 10.0.15 because the SDK's bundled 10.0.9 ILCompiler is flagged by NuGet's vulnerability audit
 (GHSA-p3jp-9v83-76w9). It also puts `vswhere` on PATH for the linker lookup.
+NativeAOT zips target AVX2 CPUs (x86-64-v3), which makes chunk generation 40-65 % faster, and each comes with a
+`-compat` zip for older CPUs (DECISIONS.md MS-19).
 
 Run the tests with `MC.Tests.exe -namespace MC.Tests.Server` (needs the 1.21.11 client jar in the cache).
 
@@ -358,8 +360,8 @@ Pumpkin's figures are from its own benchmark page,
 Minecraft 26.3, AMD Ryzen 9 9950X (16 cores), 2×16 GB DDR5-6000, Samsung 990 PRO, Manjaro Linux, server pinned to
 one CCD and bots to the other. Its homepage, <https://pumpkinmc.org/>, also claims "0.005s" startup and "~100 MB"
 idle without saying how. **These are not like-for-like.** The CPUs, operating systems and Minecraft versions
-differ, and so do the bot clients and the gameplay: Pumpkin has mobs and more mechanics; Motion Server, for now, has
-neither mobs nor item entities. Pumpkin wasn't downloaded or run here. The fair reading:
+differ, and so do the bot clients and the gameplay: Pumpkin has mobs and more mechanics; Motion Server had
+neither mobs nor item entities in that run (it has seven mob kinds and item entities now). Pumpkin wasn't downloaded or run here. The fair reading:
 
 - Idle memory is lower than Pumpkin's published figure.
 - Startup is within a few milliseconds of it on a slower CPU.
@@ -368,6 +370,28 @@ neither mobs nor item entities. Pumpkin wasn't downloaded or run here. The fair 
 - Memory at 500 players is far below Pumpkin's at 250.
 
 MS-7 and MS-9 cover the memory and broadcast designs behind these numbers.
+
+### Results with server GC (2026-11-30, 00:00 window, NativeAOT build of commit 498cc0c8)
+
+After the MS-11 changes (column-key hashing, console thread, server GC with DATAS), same method and machine. Mobs and
+item entities are on now (45 mobs around spawn at 50 players).
+
+| | Motion Server | Change from 2026-11-29 |
+|---|---|---|
+| Startup, existing world | 32 ms median, 31 ms best (the server's own `Start()` 8 ms) | +5 ms |
+| Idle memory, world loaded, no players | **43 MB RSS** (40 MB private) | +2 MB |
+| 50 players walking | 20.0 TPS; MSPT p50 0.25 / p99 0.76 / max 1.4 ms; 145 MB RSS; 0.05 cores | ticks halved; +54 MB |
+| 200 players walking | 20.0 TPS; MSPT p50 1.2 / p99 2.4 / max 4.9 ms; 167 MB RSS; 0.11 cores | ticks halved; +49 MB |
+| 500 players walking | 19.9 TPS; MSPT p50 **4.8** / p99 14.0 / max 25.0 ms; 247 MB RSS (265 peak); 0.33 cores | p50 8.6 → 4.8 ms; +48 MB |
+
+After the MS-12 memory work (03:45, NativeAOT build of f97b280a): idle **41.6 MB**; 50 players 0.20 ms p50, 142 MB
+RSS; 200 players 1.2 ms p50, **130 MB**; 500 players 20 TPS, p50 5.8 / p99 10.6 / max 15.4 ms, **210 MB** (211
+peak), 0.25 cores; startup 33 ms median.
+
+Server GC trades about 50 MB at these sizes (more at 1,000+ in one place: see the stress tests) for half the tick
+time and far shorter worst ticks at 5,000–10,000. A server that is short of memory can set `DOTNET_gcServer=0`
+(workstation GC, the earlier numbers). Against Pumpkin's published figures the conclusions above still hold: idle
+memory is below its 60 MiB, and memory at 500 players (247 MB) is far below its 1,156 MiB at 250.
 
 
 
@@ -445,6 +469,75 @@ Fourth run (21:00 window, NativeAOT build of commit 129015cd):
 - **Phases at 10,000** (ms per tick): packets 128 (spikes included), chunks 30, tracking 22, world 12.
 - **The world:** 1,295 mobs and 38,262 loaded columns.
 
-**Verdict:** stable at 10,000 (nothing dropped, nothing crashed), but 20 TPS only up to about 6,000 on 8 threads.
-The next work is allocation on the packet path at this scale (the spikes) and parallel chunk streaming.
+**Verdict then:** stable at 10,000 (nothing dropped, nothing crashed), but 20 TPS only up to about 6,000 on 8
+threads.
+
+Fifth run (2026-11-29, 23:57, NativeAOT build of commit 498cc0c8 + the GC line in the startup log). Before it, CPU
+traces of 5,000-player runs (`run-server-stress.ps1 -SpreadCount 5000 -ServerEnv "DOTNET_EnableEventPipe=1;…"`) found
+three causes, none of them allocation on the packet path (garbage was only ~40 MB/s; see MS-11):
+
+- column lookups walking long hash chains, because .NET hashes a `long` key as `cx ^ cz` (75 % of the mob tick);
+- a console write per log line on the tick thread (a fifth of the tick);
+- the tick thread suspended for workstation-GC collections of a 2 GB heap.
+
+Column keys now have their own hash, the console is written from its own thread, and the server uses server GC with
+DATAS. Results:
+
+- **10,000 players spread out, all acting: 20 TPS held** (19.7–20.0 every second once all were in). Median tick 30
+  ms (p99 ~130 ms, max 220 ms), peak RSS 2.4 GB (was 2.9 GB). All 10,000 joined (join p50 97 ms, max 2.0 s) and
+  stayed connected; 1.09 million swings, 327,622 digs and as many placements, 434,845 attacks and 764,513 armour or
+  item swaps in 160 s. Phases at 10,000 (ms per tick): tracking 18, packets 11, world 6, chunks 2, flush 2.
+
+  | Players online | TPS | Median tick |
+  |---|---|---|
+  | 3,000 | 20 | 4.8 ms |
+  | 5,000 | 20 | 10 ms |
+  | 8,000 | 20 | 21 ms |
+  | 10,000 | 20 | 22–34 ms |
+
+- **1,000 players in one chunk, all acting:** 20 TPS, median tick 3.6 ms (was 4.7), p99 17.8 ms, max 20 ms. Peak RSS
+  616 MB (was 345 MB with workstation GC: server GC keeps a bigger young generation; `DOTNET_gcServer=0` goes back to
+  the smaller, slower setting).
+
+The tick is still one thread; tracking (who sees whom, every 4 ticks) is the biggest phase at 10,000.
+
+Sixth run (2026-11-30, 03:20, NativeAOT build of commit 5e969abf), after spreading periodic passes over ticks and
+the memory work of MS-12 (the server's own `mem_mb=` report showed 476 MB of send buffers at 10,000 players, sized by
+the login burst and never shrunk):
+
+| Case | Fifth run (23:57) | Sixth run (03:20) |
+|---|---|---|
+| 10,000 spread, all acting | 20 TPS; p50 30 / p99 ~130 / max 220 ms; 2.4 GB peak RSS | **20 TPS**; p50 25 / p99 104 / max 239 ms; **1.63 GB** peak RSS (heap 777 MB) |
+| 1,000 in one chunk, all acting | 20 TPS; avg 7.1, p50 3.6 / p99 17.8 ms; 616 MB | 20 TPS; avg 6.9, p50 6.5 / p99 14.4 ms; 534 MB |
+
+All 10,000 joined (p50 96 ms, max 1.1 s) and stayed connected. At 10,000 the counted structures were: send buffers
+89 MB, receive 39 MB, encode 29 MB, visibility sets 42 MB (20 KB per player in all); sections 145 MB, biomes and
+height maps 74 MB, chunk frames 20 MB, column watcher sets 18 MB for 38,032 columns. In the one-chunk case the median
+tick rose because the visibility pass now runs on every tick for a quarter of the players instead of on one tick in
+four for all of them: the average and the p99 fell.
+
+The 03:20 build's send-buffer rule kept chunk-burst sizes, which cost 240 KB per player at 500 players with view
+distance 8 (RSS 480 MB in the standard bench). Commit f97b280a restores the drop to 4 KiB after bursts over 64 KiB
+and keeps the periodic shrink. Seventh run (03:50, NativeAOT build of f97b280a):
+
+| Case | Result |
+|---|---|
+| 10,000 spread, all acting | 20 TPS (19.7 over the last 30 s); p50 25 / p99 109 / max 213 ms; 1.70 GB peak RSS; all 10,000 joined and stayed |
+| 1,000 in one chunk, all acting | 19.9 TPS; avg 6.6, p50 6.3 / p99 13.5 ms; **420 MB** peak RSS |
+
+Eighth run (05:00, NativeAOT build of 19025f11: small packed sections read in place, shared biome arrays, the
+movement distribute on the pool at 2,000+ online). Figures while the bots were acting (the last stats line is
+taken just after they stop):
+
+| Case | Result |
+|---|---|
+| 10,000 spread, all acting | 20 TPS (19.0–20.0 each second); avg 30 ms, p50 19–20 / p99 ~110 ms; tracking ~11 ms a tick (was ~17); **1.45 GB** peak RSS; all 10,000 joined and stayed. Counted: sections 53 MB (was 144), biomes and height maps 18.6 MB (was 74) |
+| 1,000 in one chunk, all acting | 20 TPS; avg 6.5, p50 6.4 / p99 14.3 / max 15.0 ms; 509 MB peak RSS (420 in the run before; the young generation's size varies between runs of this case) |
+| Standard bench, 500 walking | 19.9 TPS; p50 5.9 / p99 11.1 ms; **178 MB** RSS (208 peak); idle 41.6 MB; 200 players 139 MB; startup 32 ms |
+
+Ninth run (07:55, NativeAOT build of d0d2637f, `MOTION_PROFILE=1`), after the spike work (MS-12: chat and the time in
+a per-tick shared buffer, the random-tick refresh spread over ticks): 10,000 spread players at 20 TPS, avg 31 ms,
+p50 21-26 ms, **1.31 GB** peak RSS, all 10,000 connected. The chat spikes (up to 250 ms) and the 31 ms physics
+spike every 5 s are gone. The slowest tick of each second (`spike_ms` in the stats file) is now 50-165 ms, and it is
+always a tick that handles a backlog of movement and block placements at once.
 
