@@ -272,7 +272,7 @@ So this is a building, exploring and chatting server for now. Missing:
 - **Dimensions**: the overworld only (no nether or end, so portals do nothing).
 - **Chat signing**: chat goes out as system messages (Paper's "no chat reports" style). Clients show it without
   the secure-chat badge, and the server says `enforcesSecureChat: false`.
-- **Other protocol versions**: 1.21.11 clients only; others get "Outdated client/server".
+- **Other protocol versions**: 1.21.11 natively; 1.20 to 1.21.10 through the repository's translator (`[versions] other = true`, the default) and 1.8.9 through the server's own legacy module (MS-21). Others get "Outdated client/server". Older clients miss some newer features (MS-23), and none was tested with the real Mojang client.
 - **Linux NativeAOT** has to be compiled on Linux (the Dockerfile does it). From Windows, the Linux zip is a
   self-contained JIT build.
 - **Not tested with Mojang's own client**: this repository never runs Mojang's code (CLAUDE.md). Compatibility was
@@ -393,6 +393,86 @@ time and far shorter worst ticks at 5,000–10,000. A server that is short of me
 (workstation GC, the earlier numbers). Against Pumpkin's published figures the conclusions above still hold: idle
 memory is below its 60 MiB, and memory at 500 players (247 MB) is far below its 1,156 MiB at 250.
 
+
+### Results (2026-12-06, 18:00 window, NativeAOT build of commit 39095b02)
+
+Same method and machine, after the Nether, End, dragon fight and the newer mob kinds (36 mobs around spawn at 500 players).
+The script's pre-generation **didn't finish** in its time this run (42 s, 4 region files), so the swarms still generated
+240 columns while they ran; the earlier runs had none to generate. Garbage collection barely ran at 50 and 200 players
+(no collections in the measured 30 s), so RSS there is mostly uncollected heap: at 500 players one gen-1 collection
+brought the heap to 40 MB.
+
+| | Motion Server | Change from 2026-11-30 (MS-12) |
+|---|---|---|
+| Startup, existing world | 72 ms median, 71 ms best (the server's own `Start()` 11 ms) | +39 ms |
+| Idle memory, world loaded, no players | 48 MB RSS (44 MB private); idle tick 0.03 ms p50 | +6 MB |
+| 50 players walking | 20.0 TPS; MSPT p50 0.47 / p99 2.2 / max 3.1 ms; 401 MB RSS (244 MB heap, no GC yet); 0.31 cores | ticks ×2; RSS +259 MB |
+| 200 players walking | 20.0 TPS; MSPT p50 1.8 / p99 3.9 / max 7.0 ms; 470 MB RSS (279 MB heap); 0.37 cores | p50 +0.6 ms; RSS +340 MB |
+| 500 players walking | 20.0 TPS; MSPT p50 7.5 / p99 11.2 / max 41 ms; 328 MB RSS (518 peak, 40 MB heap after GC); 0.57 cores | p50 5.8 → 7.5 ms; RSS +118 MB |
+| Bandwidth per player (500 walking) | 921 kbit/s down, 4.8 up | — |
+| Join time | 81 ms p50, 843 ms max | — |
+
+Against Pumpkin's published figures (60 MiB idle; 1,156 MiB RSS at 250 players; 700+ players at 20 TPS on 8 vCPU):
+idle memory is still below its figure, and memory at 500 players (518 MB at peak) is still well under half of
+Pumpkin's at 250; 500 players still use about a seventh of the 50 ms tick. But this run is worse than the 2026-11-30
+one on every line. Two causes are known: the unfinished pre-generation (the swarms paid for generation) and the lazy
+GC at low player counts. The rest is not yet explained and needs a profile; the tracking phase (4.9 of 7.5 ms at
+500) is the largest share, as before.
+
+### Results (2026-12-06, 19:00 window, same build, pre-generation fixed)
+
+The script asked for `pregen 14`, but `/pregen` takes blocks since MS-16 and refuses radii under 16, so nothing was
+pre-generated at 18:00. It now asks for `pregen 224` (14 chunks) and waits for `[pregen] finished`.
+
+| | Motion Server | 2026-11-30 (MS-12) |
+|---|---|---|
+| Idle memory | 49.7 MB RSS | 41.6 MB |
+| 50 players walking | MSPT p50 0.47 ms; 168 MB RSS | 0.20 ms; 142 MB |
+| 200 players walking | MSPT p50 2.0 ms (max 17); 165 MB RSS | 1.2 ms; 130 MB |
+| 500 players walking | MSPT p50 8.1 / p99 16.7 / max 36 ms; 232 MB RSS (238 peak) | 5.8 ms; 210 MB |
+| Phases at 500 (ms per tick) | packets 1.03, world 0.62, tracking 6.07, chunks 0.44 | tracking 4.9 |
+| Bandwidth per player (500) | 1025 kbit/s down | 921 kbit/s |
+| Startup | 75 ms | 33 ms |
+
+Memory is mostly back once the swarms don't generate terrain. Tick time and startup are still behind the 30 November
+build; the next section compares the two builds side by side.
+
+### Old against new on one machine (2026-12-06, test box)
+
+The local PC stayed busy with other sessions' tests and games, so the perf lock gave up twice. Instead, both builds were
+published for linux-x64 (self-contained, JIT): the 30 November source (f97b280a) and this branch (4e54660c). They ran
+alternately on the 32-core test box (old, new, old, new, then new with `MOTION_PROFILE=1`). The server was pinned to
+cores 0-7 and the bots to 16-31. Each run used the same toml, seed 42, a pre-generated 14-chunk area and 500 bots for
+45 s after a 25 s ramp.
+
+| 500 players | old (2 runs) | new (2 runs) |
+|---|---|---|
+| MSPT avg | 8.7, 9.5 ms | 9.4, 10.0 ms |
+| MSPT p99 / max | 16.5 / 20, 17.6 / 24 ms | 16.7 / 25, 19.2 / 31 ms |
+| Phases (packets, world, tracking, chunks) | 0.51, 0.78, 7.50, 1.02 / 0.98, 0.63, 7.20, 0.59 | 0.76, 0.71, 6.95, 0.96 / 1.02, 0.90, 8.22, 1.10 |
+| Peak RSS | 276, 270 MB | 299, 279 MB |
+| Join p50 / max | 97 / 259, 98 / 310 ms | 105 / 4564, 105 / 2634 ms |
+| Down per player | 1045, 959 kbit/s | 1029, 1020 kbit/s |
+
+Findings:
+- **Tracking has not regressed.** The two builds overlap run to run: 7.2-7.5 ms against 7.0-8.2 ms. The gap measured
+  locally (4.8 against 6.1 ms) came from a busy machine, not the code.
+- **The tick is about 7% slower overall** (9.1 against 9.7 ms on average). That is roughly 0.6 ms spread across packets,
+  world and chunks, which fits the features added since (mobs, villages, the End). No single phase accounts for it.
+- **Peak memory is 10-25 MB higher.**
+- **Some joins took 2.5-4.6 s in every run of the new build** (p50 unchanged), against at most 0.3 s for the old.
+  Each run had one 2.4-4.3 s tick a few seconds in. The cause was natural spawning: since outposts it asks which
+  structure's spawn list applies, and on a world loaded from disk the first answer worked out structure starts around
+  the chunk and the stronghold rings (128 biome searches on every core). Fixed: the tick no longer waits for structure
+  references (a thread of their own works them out), and the rings are worked out at startup and kept in the
+  dimension's `data` folder (docs/DECISIONS.md). After the fix (3 runs): joins 92-100 ms p50 and 334-414 ms max,
+  steady at 20 a second, with no tick over 234 ms (the first ticks, with a cold JIT). MSPT averaged 9.2-10.6 ms and
+  peak RSS was 266-292 MB.
+- **Profile of tracking at 500** (ms per tick): `Distribute` (sending the batched movement) 5.3, visibility 2.4.
+  Building the grid and the per-player movement loop are each under 0.2. Sending, not deciding, is the cost.
+- **Startup trace on the box:** the log opens at 64 ms after process start (runtime and JIT), reading the vanilla
+  jar takes 13 ms, building the server 53 ms, registering mods 1 ms, and `Start()` 149 ms, giving 280 ms in all with
+  a cold JIT.
 
 
 ### Stress tests
@@ -541,3 +621,147 @@ p50 21-26 ms, **1.31 GB** peak RSS, all 10,000 connected. The chat spikes (up to
 spike every 5 s are gone. The slowest tick of each second (`spike_ms` in the stats file) is now 50-165 ms, and it is
 always a tick that handles a backlog of movement and block placements at once.
 
+### Mixed-version load
+
+`tools/bench/server/run-mixed-load.sh` runs on the Linux test box (32 threads; the server is pinned to CPUs 0-7 and the
+bots to 8-31).
+- **World:** the normal noise world, seed 42, creative, mobs on, view distance 8, simulation distance 6.
+- **Bots:** half explore, flying straight out at 10 blocks a second (loading and generating new terrain). The other
+  half stay in a group at spawn building, breaking and fighting mobs (`--actions`).
+- **Versions:** `motion-bots --protocols 774,773,769,765,763,754` gives the bots 1.21.11, 1.21.9, 1.21.4, 1.20.3, 1.20
+  and 1.16.5 in turn, so five in six go through the translator. `native` runs every bot on 1.21.11.
+- **Measured:** each line is averaged over the steady part (from 10 s after the ramp to the end).
+  - **xlate:** the server's own time in the translator (`xlate_ms` in the stats line), all threads.
+  - **Per player:** that time divided by the translated players and by 20 ticks.
+
+**Chunks for older clients re-encoded per palette (2026-12-16).** The translator used to unpack every section of every
+chunk it sent to an older client into 4,096 states, look each one up through a name-keyed table, and pack it again
+with a new palette. That happened on the tick thread, for every translated player.
+- **Now:** `Sections.Transcode` maps only the palette (an array lookup) and copies the packed indices as they are.
+- **Global palette:** only a section using the global palette is unpacked, to be packed again at the older release's
+  width.
+- **Tested:** the same states and biomes come out for every release (`SectionsTranscodeLikeBlockByBlock`).
+
+| Run | Tick avg | Tick p99 (worst second) | xlate | Per translated player | Alloc | GC pause | Out per player |
+|---|---|---|---|---|---|---|---|
+| 50 mixed, before | 32.8 ms | 1,215 ms | 283 ms/s | 353 µs/tick | 123 MB/s | 13.5 ms/s | 31.5 kB/s |
+| 50 mixed, after | 3.0 ms | 57 ms | 26 ms/s | 32 µs/tick | 42 MB/s | 9.7 ms/s | 26.9 kB/s |
+| 50 native (all 1.21.11) | 1.1 ms | 18 ms | - | - | 39 MB/s | 9.3 ms/s | 29.2 kB/s |
+| 100 mixed, before | 122 ms (overloaded) | 3,646 ms | 979 ms/s | 597 µs/tick | 315 MB/s | 26.9 ms/s | 19.2 kB/s |
+| 100 mixed, after | 5.7 ms | 103 ms | 56 ms/s | 34 µs/tick | 62 MB/s | 11.5 ms/s | 29.8 kB/s |
+| 100 native | 1.5 ms | 22 ms | - | - | 41 MB/s | 10.0 ms/s | 29.7 kB/s |
+
+- **Generation:** about 52-64 new chunks a second in every run, with the explorers using what's generated.
+- **Heap:** 640-780 MB on average and at most about 1 GB in every run.
+- **Before at 100 bots:** the server fell behind, so the explorers got fewer chunks (19 kB/s each instead of 30).
+
+**Older clients' chunks translated once per release, off the server thread (2026-12-16).** After the per-palette
+change, most of what was left on the server thread was zlib. Each older client's chunk was decompressed from the
+shared frame, translated, and compressed again, separately for every older client.
+- **Now:** a worker translates the column's shared frame once for each release and dimension height
+  (`ProtocolTranslator.ChunkShareKey`; `Net/ChunkTranslations`). The result is kept on the column
+  (`Column.Translated`) until the column changes, so every client of that release gets the same bytes.
+- **Waiting:** a chunk whose translation isn't ready yet is skipped for that tick, like one still being encoded.
+- **Memory:** the kept translations add about 50-80 MB of heap here.
+
+| Run | Tick avg | Tick p99 (worst second) | xlate | Alloc | Heap avg / max | Explorers' chunks each |
+|---|---|---|---|---|---|---|
+| 100 mixed, per-palette only | 5.7 ms | 103 ms | 56 ms/s | 62 MB/s | 694 / 1,020 MB | 1,014 |
+| 100 mixed, translated once per release | 2.5 ms | 87 ms | 48 ms/s | 55 MB/s | 775 / 1,095 MB | 925 |
+| 50 mixed, translated once per release | 1.5 ms | 41 ms | 27 ms/s | 45 MB/s | 724 / 1,020 MB | - |
+| 100 native | 1.5 ms | 22 ms | - | 41 MB/s | 673 / 980 MB | 1,014 |
+
+A look-ahead that started translations before a chunk's turn made no difference, so it was dropped.
+
+**Correction (2026-12-16):** the 9 % fewer chunks per explorer above was noise, not a cost of the workers. Single runs on
+the box land near 55-57 or near 42-47 chunks a second, and the same build lands in both groups. Three alternating runs
+of each build, the one before the workers and the one after:
+
+| Build | New chunks/s | Chunks per explorer | Tick avg |
+|---|---|---|---|
+| Before the workers | 54.9 / 56.7 / 55.9 | 998 / 1,013 / 1,009 | 5.7-5.9 ms |
+| Shared per release, after | 54.8 / 57.0 / 55.6 | 994 / 1,013 / 1,004 | 2.2-2.3 ms |
+
+Translation uses 35-55 ms of CPU a second across all threads, so it isn't slowing generation. Compare builds with
+alternating runs, not single ones.
+
+**Joins (2026-12-16).** A profile of the first 20 seconds of play (100 mixed bots joining) found most of the tick's
+worst seconds were in `Join`.
+- **Registry codec:** every older client before 1.20.5 had the registry codec rebuilt as NBT and encoded, about 30 %
+  of join time. It is now encoded once per release and reused while the server's registry packets are the same objects
+  (`ProtocolTranslator.QueuedCodecBlob`).
+- **First join:** advancements and smithing recipes were read from the client jar on the first join's tick (about
+  150 ms). They are now read on a worker at server start.
+- **Result:** join work on the server thread over those 20 s fell from 871 to 652 ms.
+
+| Run | Tick avg | Tick p99 (worst second) | Alloc | Heap avg / max |
+|---|---|---|---|---|
+| 100 mixed, before | 2.5 ms | 87 ms | 55 MB/s | 775 / 1,095 MB |
+| 100 mixed, after (two runs) | 2.4-2.5 ms | 30-33 ms | 49-59 MB/s | 758-776 / 1,080 MB |
+| 50 mixed, after | 1.3 ms | 39 ms | 52 MB/s | 708 / 1,026 MB |
+
+**Not yet:**
+- Older bots report 0.9-1.8 s from connect to play against 0.09 s for 1.21.11 bots. Most of that is on the bot side
+  (the bots translate too, on the same 8 cores), and it varies widely between identical runs.
+- What's left of join work on the server thread is per player: the advancements packet translated for each older
+  client (about 2 ms per join), the command tree, and the join message written to the console.
+
+**Other players' movement shared per release (2026-12-16).** After the join fixes, half of the tick was spent in
+`Distribute`. Each older client re-parsed and re-encoded the same frames: other players' moves, head turns, swings,
+equipment and entity data, plus chat and the time.
+- **Now:** each player's segment, and the frames for everyone, are translated once per release per tick
+  (`MotionServer.DistributeTranslated`, on `ChunkTranslations.Frames`). Every client of that release gets the same
+  bytes.
+- **Why it's safe:** these packets translate from the release's tables and the server's registries alone. Segments only
+  describe players.
+- **Test:** `OlderClients_SeeAPlayerMoveOncePerRelease` has two clients on 1.20 plus 1.16.5 and 1.21.4. All of them
+  see a 1.21.11 player step, jump 12 blocks and swing.
+
+| Run | Tick avg | Tick p99 (worst second) | xlate | Alloc | Heap avg / max |
+|---|---|---|---|---|---|
+| 100 mixed, before | 2.4-2.5 ms | 30-33 ms | 46-58 ms/s | 49-59 MB/s | 758-776 / 1,080 MB |
+| 100 mixed, after (two runs) | 2.0-2.1 ms | 32-36 ms | 34-41 ms/s | 41-69 MB/s | 782-823 / 1,162 MB |
+| 50 mixed, before | 1.3 ms | 39 ms | 29 ms/s | 52 MB/s | 708 / 1,026 MB |
+| 50 mixed, after | 1.35 ms | 40 ms | 26 ms/s | 63 MB/s | 746 / 1,135 MB |
+
+At 50 bots, fewer older clients share each release and each segment, so it makes no difference there. It pays off as
+watchers per release grow. Profiling scripts: `tools/bench/server/profile-mixed-load.sh` and `profile-tree.py`.
+
+**Batched sends, mob moves per release, cheaper drowned tries (2026-12-16).** All measured as three alternating runs
+of each build at 100 mixed bots.
+- **Batched sends:** each older watcher's translated frames now go out as one send (one lock on its connection), not
+  one send per player segment. A profile showed `DistributeTranslated` falling from 473 to 104 ms over 20 s. The tick
+  didn't measurably change: 2.19 / 2.26 / 2.17 ms before, 2.22 / 2.20 / 2.13 after. Kept for the lower lock traffic.
+- **Mob moves:** mob movement frames (moves, head turns, position syncs) are now translated once per release per mob
+  for the column's older watchers, instead of once per watcher (`Mobs.Broadcast`).
+- **Drowned tries:** a water spawn try now checks sky light and the biome's drowned chance before block light, the
+  costly test (`Light.Block` was a fifth of mob ticking). Most tries fail on the chance, which is zero outside rivers
+  and oceans.
+
+| Build | Tick avg | Tick p99 (worst second) | New chunks/s | Chunks per explorer |
+|---|---|---|---|---|
+| Before (batched sends only) | 2.06 / 2.05 / 2.36 ms | 40 / 38 / 37 ms | 47 / 55 / 57 | 928 / 998 / 1,010 |
+| Mob moves and drowned tries | 1.89 / 2.00 / 2.11 ms | 32 / 31 / 44 ms | 58 / 54 / 54 | 1,021 / 989 / 990 |
+
+About 7 % off the tick on average, close to the run-to-run noise.
+
+## Attributes (2026-12-16)
+
+The server now sends attribute updates (`Server/Attributes.cs`); before, it sent none. Clients take their armour bar,
+attack indicator, walking speed and field of view, maximum health and size from these.
+- **Per tick:** each player's inputs (armour, held item, sprinting, four effects, /attribute bases) are hashed. Only
+  when the hash changes are the attributes worked out, and only the attributes that changed are sent.
+- **Modifier ids:** vanilla's (`minecraft:armor.helmet` and so on, `minecraft:base_attack_speed`,
+  `minecraft:sprinting`, `minecraft:effect.speed`), so a client that applies one itself doesn't count it twice.
+- **After a respawn:** everything is sent again, because the client has a new player entity.
+- **Mobs:** their maximum health goes as they appear and when it changes.
+- **/attribute:** reads a value, or reads, sets and resets a base. Modifiers aren't supported.
+- **Older releases:** the translator writes each release's layout. 1.20.5 and 1.21 use the attribute ids from the
+  wiki's Update Attributes table for each (Packets revisions 2773288 and 2773333), since their version tables have none.
+- **Load cost:** at 100 mixed bots it adds about 0.1 ms a tick. The builder bots switch held items and armour often,
+  and each switch works out and sends attributes again. Two alternating runs each:
+
+| Build | Tick avg | Tick p99 (worst second) | Heap avg | Out |
+|---|---|---|---|---|
+| Before attributes | 2.02 / 1.96 ms | 37 / 35 ms | 764 / 780 MB | 2,701 / 2,936 kB/s |
+| With attributes | 2.08 / 2.12 ms | 48 / 44 ms | 793 / 777 MB | 2,890 / 2,899 kB/s |

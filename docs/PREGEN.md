@@ -200,6 +200,246 @@ them safely would need reference counts on every reader; the logs are already bu
 so that was left. New proto chunks (12.6 % at radius 1,000) are the cache filling up the first time (about 3,800 of
 them), which matters less the larger the radius.
 
+### Check on 2026-12-07 (branch claude/motion-server-ddd8ad at 14500b23)
+
+Test box (EPYC 7763), linux-x64 single-file JIT build, default `memory-mb = 2048` (30 threads), seed 42,
+`--pregen-bench`, run while another session's server idled on the box:
+
+| Radius | Chunks/s | Seconds | Peak RSS | CPU (cores) | Protos per chunk | Logs per chunk |
+|---|---|---|---|---|---|---|
+| 1,000 | 1,167 | 13.8 | 1,539 MB | 24.6 | 1.10 | 1.05 |
+| 5,000 | **2,566** | 153.2 | **1,970 MB** | 25.2 | 1.13 | 1.06 |
+
+Speed holds at the level of the 2026-11-30 second pass (2,494-2,518 chunks/s), and the peak at radius 5,000 is about
+0.5 GB lower than then (2,437-2,447 MB). The server work in between (mobs, raids, villages) hasn't slowed generation.
+
+### Streamed chunk writes (2026-12-07)
+
+An allocation trace of the radius-1,000 run (5.2 GB sampled) put about a tenth of pre-generation's allocation in
+building each chunk's NBT tag tree only to serialise it: packed `long[]` block data (5.7 %), the encoder's boxed
+compound enumerator (3.0 %), tag objects and entry arrays (~3 %). Threads also spent 2.4 % of their time waiting on
+the collector inside that step. Pre-generation now streams each chunk straight into the thread's reused buffer
+(`ChunkNbt.WriteDiskScratch`): palette entries are encoded once per block state, block and biome data are packed as
+they are written, and the encoder walks compounds by index. A unit test checks the bytes are identical to the tag-tree
+path (`ChunkNbt_StreamedWrite_MatchesTheTagTreeBytes`), with and without block entities.
+
+| Radius | Before (chunks/s, peak) | After (chunks/s, peak) |
+|---|---|---|
+| 1,000 (4 runs) | 1,167, 1,539 MB | 1,013-1,131, 1,363-1,405 MB |
+| 5,000 | 2,566, 1,970 MB | **2,635**, 2,005 MB |
+
+Radius 1,000 is mostly warm-up (template loads, first protos) and swings ±5 % run to run; its peak fell by about
+140 MB. At radius 5,000 the speed rose 2.7 %. Turning DATAS off (all server GC heaps from the start) was tried earlier
+and gave no speed (1,078 chunks/s at radius 1,000) at 3.8 GB peak, so the GC mode stays as it is; the remaining GC
+waiting has to come from allocating less (decoration logs 17 %, proto chunk arrays 7.5 %, carver steps 6 %).
+
+### Corner columns and decoration logs (2026-12-07)
+
+Splitting the CPU trace by subtree: the cell-corner step (`ComputeCorners`) was 13.8 % of pre-generation time, but
+only 3.1 % was computing noise. Another 5.4 % was threads parked for the garbage collector inside `Array.Copy`, and about
+3.5 % was the copying itself. Each chunk kept one corner array per interpolated node, so a cached column came in as one
+copy per node, and a computed one was copied twice. The chunk now keeps its corners column by column in the cache's own
+layout. A cached column comes in with one block copy, and a computed one is filled in place and copied once into the
+cache. Decoration logs (17 % of allocation) now hold exactly sized arrays of the blocks they changed, instead of lists
+sized to every write attempted.
+
+| Radius | Before this step | After |
+|---|---|---|
+| 1,000 (3 runs) | 1,013-1,131 chunks/s, 1,363-1,405 MB | 1,130-1,198 chunks/s, 1,330-1,457 MB |
+| 5,000 | 2,635 chunks/s, 2,005 MB | **2,672** chunks/s, **1,907 MB** |
+
+Against the 2026-12-07 check (2,566 chunks/s, 1,970 MB), radius 5,000 is now 4.1 % faster. The terrain tests (golden
+digest, vanilla noise stage, reused protos, order and thread independence) pass unchanged. Cave carver steps (6 % of
+allocation) were left: each cave system is planned once and cached, so that allocation is the plan itself.
+
+### What is left in the generator's own work (trace on 2026-12-07, after c51be6f4)
+
+A fresh CPU trace of the radius-1,000 run (box, sampling, about 25 % slower while tracing). Shares are inclusive, as
+a fraction of pre-generation thread time:
+
+| Step | Share | Notes |
+|---|---|---|
+| Noise fill (`TerrainFiller.Fill`) | 26.6 % | density tree per cell (`BinaryDf` 5.1 %, `RangeChoiceDf` 3.7 %, `UnaryDf` 3.0 % self), aquifers 3.2 %, interpolation 2.4 % |
+| Corner columns | 13.9 % | cache writes 6.5 % (memmove into the cold table), computing about 3 % |
+| Decoration | 19.8 % | ores 5.5 % self (the ore volume itself; already one pass with a reused mark array) |
+| Surface rules | 13.1 % | |
+| Biomes | 5.9 % | climate R-tree search 7.1 % self across all callers |
+| Structures | 6.2 % | |
+| GC polls | 5.8 % | down from 13.7 % before the two allocation passes |
+
+Tried and dropped: keeping the 9 inner corner columns of each chunk out of the shared cache (only the 16 edge columns
+meet a neighbour). Speed did not improve (2,644 against 2,672 chunks/s at radius 5,000; 1,052-1,090 at radius 1,000),
+because structure height checks (`BaseHeight`, a 2×2-column noise area) read those inner columns back from the cache.
+The density interpreter is already vectorised with cell-bound short-circuits. The next real step is fusing hot
+density subtrees into compiled code, which is a larger project than one pass.
+
+### Solid cells in the ore-vein band (2026-12-13)
+
+The noise fill settles a cell whole when interval arithmetic shows it is all rock or all air. Cells in the vein
+band (y −60 to 50) and near structures always got per-block density, because veins can turn stone into ore,
+granite or tuff. A solid block's density value is never used again, though. Only the vein functions decide it, and
+they answer "no vein" whenever |toggle| < 0.4, without reading the ridged noise. So a vein-band cell that is provably
+solid now skips the final-density fill. It computes the toggle, the ridged noise only if some block reaches 0.4, and
+the vein per block, giving the same blocks as before. The golden digest and vanilla-match tests pass unchanged.
+
+The test box was shared with other containers that night (load average 26-48), so the speed is an interleaved A/B
+at radius 2,000 with the previous build:
+
+| Build | Chunks/s (3 runs) | Chunks per core-second | Peak RSS |
+|---|---|---|---|
+| before | 1,849-1,898 | 82.1 | 1,701-1,735 MB |
+| after | 1,792-2,004 | 84.1 | 1,588-1,628 MB |
+
+About 2.4 % less CPU per chunk and about 90 MB lower peak. Raising the pool from 30 to 32 threads gave nothing
+(2,569 chunks/s at radius 5,000, 24.5 cores busy), so per-chunk work, not thread count, limits speed.
+
+### Fused density kernels, measured (2026-12-13)
+
+Asked to compile the hottest density trees into fused code, I built and measured that first. The design and why it was dropped are in
+`docs/DECISIONS.md` ("Fused density kernels: tried, measured, dropped").
+
+- **Stage 1:** a per-cell kernel for the final-density tree above the interpolated markers: 17 nodes over 5 corner slots, four blocks
+  per AVX2 vector, with the same bounds short-circuits. Bit-identical to the interpreter on every cell of 6 chunks, but slower: 1.22 µs
+  against 1.05 µs per cell on the PC, and no change on the box. The interpreter already fills whole cells at once, with SIMD, so a
+  fused tree only saves virtual calls, which were not the cost. Hoisting the y interpolation out of the kernel did not change that.
+- **Where the noise time goes instead:** stopwatch timers, not the sampling profiler. EventPipe samples threads only at safepoints, so it
+  over-counts `Memmove` (11.9 %) and `PollGC` (7 %). The timer for the corner cache's writes says they are 0.6 % of a chunk, not the 8 %
+  the trace shows. Per generated chunk on the box (radius 2,000, CPU ms, all threads; the bench now prints this as `PREGEN_STAGES`):
+
+  | Stage | ms/chunk | Share |
+  |---|---|---|
+  | Noise (corners about 2.2, fill about 2.2) | 4.3-4.5 | 37 % |
+  | Decoration | 2.7 | 23 % |
+  | Surface | 2.1-2.3 | 19 % |
+  | Biomes | 0.8-1.0 | 8 % |
+  | Structure beardifier setup | 0.7-0.8 | 6 % |
+  | Carvers | 0.4 | 4 % |
+  | Total CPU | 11.7 | |
+
+  Among the corners, one interpolated slot (the overworld's main terrain value) is about 88 % of the time. Within it, the blended
+  3D noise is about 63 of 77 µs per corner column.
+- **Two changes kept:**
+  - *Blended noise:* the column sampler now runs four heights at once even when each height sits in its own unit cube, which is the
+    usual case at the 8-block corner spacing. Each lane gets its own cube's gradients. A test checks it against the point sampler
+    bit for bit. Sloped cheese went from 77 to 47-58 µs per column on the PC.
+  - *Beardifier:* cells of a structure chunk where the beardifier is exactly 0 everywhere now take the ordinary path, shortcuts
+    included. A test fills 12 structure chunks both ways and compares the blocks.
+- **Interleaved A/B on the box** (4 pairs, radius 2,000, load average 26-33):
+
+  | Build | Chunks/s | Chunks per core-second |
+  |---|---|---|
+  | before (ee1bd7b5) | 1,602-1,779 | 85.0 |
+  | after | 1,723-1,882 | 85.5 |
+
+  The noise stage fell from about 4.5 to 4.3 ms per chunk, but the whole chunk is within the box's noise. The generator's time
+  is spread over six stages of 0.4-4.5 ms, and no single density tree is more than about 15 % of it. "Clearly past 10× Chunky" is
+  therefore a stage-by-stage job (decoration, surface rules, aquifers and the fill, biomes), not one compiler.
+
+### Decoration pass (2026-12-13)
+
+Per-feature stopwatch timers on the box (radius 2,000) split decoration's 2.7 ms per chunk as follows:
+
+- The big stone blobs (granite, diorite, andesite, tuff, gravel, dirt): about 1.0 ms. Ores in total: about 1.4 ms.
+- The amethyst geode: 0.26 ms, even though only about 1 chunk in 24 has one.
+- Structure pieces: 0.2 ms.
+- The rest is spread thinly over trees, vegetation, lichen and sculk.
+
+Two changes, both giving the same blocks:
+
+- **Ore blobs:** each row of a blob sphere now visits only the run of blocks inside the sphere. The run is found by
+  probing outward from the block nearest the centre with the exact original test, which only grows with distance, so
+  the blocks are visited in the same ascending order. Before, every block of the bounding box was tested: 52 k tests
+  for 29 k blocks inside spheres per chunk.
+- **Geodes:**
+  - The geode noise is built once per seed instead of on every placement.
+  - The noise is sampled one column of heights at a time with the SIMD column sampler, instead of once per block of
+    the 33³ box.
+  - A test checks the new column overload against the point sampler, bit for bit.
+
+Box A/B, 4 pairs at radius 2,000: total CPU per chunk went from 11.49 to 11.38 ms, about 1 %. This is at the edge of
+what the shared box can resolve.
+
+**Tried and dropped:** keeping half-used proto chunks out of the stale sweep. That sweep drops cache entries unused for
+2,048 columns, so the borders between 64×64-chunk blocks get built twice. Without it:
+
+- Radius 2,000: protos per chunk fell from 1.12 to 1.03 and CPU per chunk by 6 %, but peak memory rose by 600 MB.
+- Radius 5,000: CPU per chunk fell only 1 % (9.01 to 8.92 ms), peak memory rose from 1,964 to 2,797 MB, and the run
+  was slower (2,301 against 2,600 chunks/s).
+
+### Surface rules, aquifers and biomes (2026-12-13)
+
+**Surface rules** (about 2.1 ms per chunk on the box): measured on 400 chunks on the PC, per chunk.
+
+- Each column takes about 61 scan steps, about 15.5 k per chunk.
+- Rules are evaluated about 7.6 k times.
+- The stone-run scan reads about 56 k blocks but costs only about 0.08 ms.
+- The rest is the column loop itself. It already has exact shortcuts: a constant result by height below the
+  preliminary surface, and a skip through the dead zone.
+
+Timing smaller pieces with per-block stopwatch calls doesn't work: each call costs about 20 ns, more than most of the
+pieces it measures. The box can't sample with `perf` either (LXC, `perf_event_paranoid` 4). The fuzzy biome zoom,
+the aquifer and the noise-biome lookups already cache their parts (zoom groups, fiddle offsets, quart biomes, fluid
+statuses, level bounds) and have exact air shortcuts. No change in these stages was clearly above the box's
+resolution of about 2 %, so none was committed.
+
+**Where that leaves the comparison:**
+
+- On the box, radius 5,000 now runs at 2,600 chunks/s, against 2,217-2,269 when the PC figure below was taken.
+- If the PC gained the same 15 %, the radius-500 PC figure would be about 1,800-2,000 chunks/s, 11-12× Chunky on the
+  i7-12700KF. That is an estimate, not a PC measurement; PC benchmark slots belong to the perf session.
+- Further gains are now spread over many 1-3 % items in every stage.
+
+### Worldgen caches while exploring (2026-12-16)
+
+The gameplay session's flight benchmark showed the built-in server's heap growing by about 96 MB over 45 more loaded
+columns, almost all of it worldgen caches. Profile: `tests/MC.Tests/World/WorldGenMemoryProfile.cs` (opt-in,
+`MC_GENMEM=1`). It "flies" one chunk a step along +x and generates the new 25-column band at each step on 6 threads,
+as the built-in server does at view distance 12. It prints the live heap after a full collection, then empties one
+cache at a time to see what each held. Seed 42, linux-x64 JIT on the test box.
+
+What held the heap after 9,625 columns (before the change):
+
+| Cache | MB | Grows while exploring? |
+|---|---|---|
+| Proto chunks (use-tracked, 1,024-entry FIFO) | 96 | no, ~470 entries |
+| Noise corner columns (direct-mapped, 32,768 columns) | 96 | no, full after a few thousand chunks |
+| Carver starts (cave systems; direct-mapped, 32,768 slots) | 59 | **yes**: about 20 KB per cave system; heading for ~150 MB with every slot filled |
+| Climate (flat columns, climate columns, memos) | 20 | no |
+| Structure starts and references (FIFOs of 40,000 / 20,000) | 6 | until full, 13-14 MB |
+| Data, noises, density functions | 110 | no |
+
+Changes:
+
+- **Carver starts** use a two-generation cache (`AgedCache`). New starts go into the young table, and a start found only
+  in the old table is copied back into the young one. After 4,096 stores (512 per pre-generation worker when that is
+  more) the young table becomes the old one and the old one is dropped. A start still in use is never lost, and the
+  cache rebuilt no more starts than the full table did (19,246 against 19,553 cave plans over the same flight).
+- **Corner columns:** the table was meant to hold about 64 MB but rounded its slot count up, so an overworld had
+  32,768 columns (100 MB). It now rounds down: 16,384 columns, 51 MB.
+
+Heap during the same flight:
+
+| Columns flown | 1,750 | 9,625 | 14,125 | 18,625 | 23,125 |
+|---|---|---|---|---|---|
+| Before | 283 MB | 395 MB | 426 MB | 441 MB | not run (still rising: +15 MB over the last 4,500 columns) |
+| After | 260 MB | 301 MB | 300 MB | 308 MB | 308 MB |
+
+After the change the heap stays flat once the structure FIFOs are full. Carver starts hold 16 MB and corner columns
+50 MB. Columns per second in the profile went from 422 to 439, so it is no slower.
+
+Pre-generation, radius 1,500 (35,718 chunks) on the box, three interleaved rounds. The box's host was busy (load
+around 25), so a single round varies by ±5 %.
+
+| Build | Chunks/s | Mean | Peak RSS |
+|---|---|---|---|
+| Before | 1,795 / 1,926 / 1,872 | 1,864 | 1,554-1,618 MB |
+| After (16,384 corner columns) | 1,922 / 1,753 / 1,944 | 1,873 | 1,468-1,673 MB |
+| 8,192 corner columns (tried) | 1,843 / 1,794 / 1,779 | 1,805 | 1,433-1,489 MB |
+
+Halving the corner table made no measurable difference to pre-generation speed; halving it again cost about 3 %, so
+it stays at 16,384. The golden chunk digests (`Output_MatchesGoldenDigest`) are unchanged with the defaults, and also
+with tiny caches forced (`MC_CARVERGEN=16 MC_CORNERCAP=1024`, a turnover every 16 stores).
+
 ## Comparing with Chunky
 
 Chunky's own pages publish no speed figure (README, wiki and Modrinth page, checked 2026-11-30). Running Chunky or
@@ -210,10 +450,24 @@ Paper here isn't allowed (no third-party server code), so the comparison uses pu
 |---|---|---|---|
 | [nemez.net CPU benchmarks, chunk generation](https://nemez.net/posts/20240414-minecraft-cpu-performance-testing/page-8/) | Paper 1.20.4, Chunky 1.3.136, `worker-threads: 4`, 4 GB heap | 500 | Intel i7-12700KF **162**; Ryzen 9 7900X3D 183 (fastest listed); Ryzen 7 5800X3D 141; Ryzen 5 5600 132 |
 | [mctoolbox.net Chunky guide](https://mctoolbox.net/mod/chunky) | Fabric, Chunky 1.5.3, Intel i3-12100F | 500 | about 103 (4,225 chunks in 41 s) |
-| Motion Server, this page | i5-13600K (same Intel generation family as the 12700KF: 6 P + 8 E cores against 8 P + 4 E), NativeAOT AVX2, 20 threads | 500 | **1,583-1,755** (two runs, 17:16) |
+| Motion Server, this page | i5-13600K (same Intel generation family as the 12700KF: 6 P + 8 E cores against 8 P + 4 E), NativeAOT AVX2, 20 threads | 500 | **1,793** (quiet run, 2026-12-15 00:12; earlier 1,583-1,755 in two runs on 2026-11-30) |
 
-**Against Paper with Chunky on the closest listed CPU (i7-12700KF, 162 chunks/s), Motion Server is about 10×
-(9.8-10.8×) faster at the same radius.** Against the fastest CPU on that list it is 8.7-9.6×. Caveats:
+**Rerun on 2026-12-14 (22:56, NativeAOT AVX2 build of 4f813096, under the perf lock):** 4,222 chunks in 3.4 s,
+**1,231 chunks/s**, 806 MB peak, 10.8 cores on average; CPU per chunk 8.8 ms (biomes 0.76, noise 3.88, surface 1.29,
+carvers 0.40, decorate 2.52, beard 0.97). This run **isn't valid as a speed figure**: another session's test run
+(MC.Tests) used the CPU from start to end, and perf-lock reported the background as not quiet both times. The CPU per
+chunk is the more useful number from it; a quiet rerun is still needed before the 10× figure below can be updated.
+
+**Quiet rerun (2026-12-15 00:12, same build, the perf lock held and the background quiet at start and end):**
+4,222 chunks in 2.4 s, **1,793 chunks/s** for the whole run (2,025 chunks/s in the generation phase the log reports),
+832 MB peak, 15.2 cores on average; CPU per chunk 8.47 ms (biomes 0.66, noise 3.33, surface 1.12, carvers 0.36,
+decorate 2.20, beard 0.88). This is the figure the comparison below uses: 2 % above the 2026-11-30 best (1,755) and
+inside the 1,800-2,000 estimated from the box. A radius-500 run is short (about 2 s), so one run moves by a few
+percent.
+
+**Against Paper with Chunky on the closest listed CPU (i7-12700KF, 162 chunks/s), Motion Server is about 11×
+(1,793 / 162 = 11.1×) faster at the same radius** (2026-11-30: 9.8-10.8×). Against the fastest CPU on that list
+(183) it is 9.8×. Caveats:
 
 - The CPUs aren't identical: the 13600K is a generation newer, with similar multi-threaded performance.
 - The Paper numbers use `worker-threads: 4`. Paper can be given more generation threads, and Chunky would go faster
